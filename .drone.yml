@@ -1,12 +1,55 @@
+# Flow: PR to staging/main -> secret scan + dependency scan + build check (no push, no deploy)
+#       staging push -> build -> deploy staging -> retag as prod-tree-<tree hash>
+#       main push -> find the image for main's tree hash -> deploy prod (none found: fail).
+# No QA gate: a prod-tree tag means the image built and rolled out on staging.
+---
+kind: pipeline
+type: kubernetes
+name: validate-pr
+
+trigger:
+  event:
+    - pull_request
+  branch:
+    - staging
+    - main
+
+steps:
+  - name: secret-scan
+    image: zricethezav/gitleaks:v8.30.1
+    commands:
+      - gitleaks detect --source . --verbose
+
+  - name: dependency-scan
+    image: ghcr.io/aquasecurity/trivy:0.77.0
+    commands:
+      - trivy fs --severity CRITICAL --exit-code 1 .
+
+  - name: build-check
+    image: plugins/kaniko-ecr
+    settings:
+      no_push: true
+      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
+      repo: industrysolutions/capitalmarkets-react-agent-stocks
+      dockerfile: Dockerfile.backend
+
 ---
 kind: pipeline
 type: kubernetes
 name: staging
 
+# One staging run at a time: runs share one staging release.
+concurrency:
+  limit: 1
+
 trigger:
   branch:
     - staging
+  event:
+    - push
 
+# No paths filter: every commit changes the tree hash, so every commit needs
+# its own image or the release to main finds none.
 steps:
   - name: publish-backend
     image: plugins/kaniko-ecr
@@ -15,16 +58,13 @@ steps:
       registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
       repo: industrysolutions/capitalmarkets-react-agent-stocks
       tags:
-        - git-${DRONE_COMMIT_SHA:0:7}
+        - git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}
         - latest
       dockerfile: Dockerfile.backend
       access_key:
         from_secret: ecr_access_key
       secret_key:
         from_secret: ecr_secret_key
-    when:
-      event:
-        - push
 
   - name: deploy-backend-staging
     image: public.ecr.aws/kanopy/drone-helm:v3
@@ -35,7 +75,7 @@ steps:
       namespace: industrysolutions
       release: capitalmarkets-react-agent-stocks
       values:
-        - "image.tag=git-${DRONE_COMMIT_SHA:0:7}"
+        - "image.tag=git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}"
         - "image.repository=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/capitalmarkets-react-agent-stocks"
         - "ingress.enabled=true"
         - "ingress.hosts[0]=capitalmarkets-react-agent-stocks.industrysolutions.staging.corp.mongodb.com"
@@ -47,37 +87,119 @@ steps:
       api_server: https://api.staging.corp.mongodb.com
       kubernetes_token:
         from_secret: staging_kubernetes_token
-      values_files: [ "environments/staging.yaml" ]
-    when:
-      event:
-        - push
+      values_files: ["environments/staging.yaml"]
+
+  # Helm returns before the pods are ready, so a green build needs this wait.
+  - name: wait-for-staging-rollout
+    image: alpine/k8s:1.31.5
+    environment:
+      STAGING_KUBE_TOKEN:
+        from_secret: staging_kubernetes_token
+    commands:
+      - |
+        K="kubectl --server=https://api.staging.corp.mongodb.com --token=$STAGING_KUBE_TOKEN --namespace=industrysolutions"
+        if ! $K rollout status deployment/capitalmarkets-react-agent-stocks-web-app --timeout=300s; then
+          echo "❌ Staging rollout did not complete"
+          $K get pods -l app.kubernetes.io/instance=capitalmarkets-react-agent-stocks -o wide || true
+          $K get events --sort-by=.lastTimestamp | tail -30 || true
+          exit 1
+        fi
+        echo "✅ Staging rollout complete"
+
+  # The tree hash survives the merge into main, so production derives the same tag.
+  - name: compute-prod-tag
+    image: alpine/git:latest
+    commands:
+      - |
+        set -eu
+        # Assign first: inside echo, a git failure would be ignored.
+        TREE=$(git rev-parse 'HEAD^{tree}')
+        echo "prod-tree-$TREE" > .image-tag
+        cat .image-tag
+
+  - name: retag-image-for-prod
+    image: amazon/aws-cli:latest
+    environment:
+      AWS_ACCESS_KEY_ID:
+        from_secret: ecr_access_key
+      AWS_SECRET_ACCESS_KEY:
+        from_secret: ecr_secret_key
+      AWS_DEFAULT_REGION: us-east-1
+    commands:
+      - |
+        set -e
+        NAME="industrysolutions/capitalmarkets-react-agent-stocks"
+        SOURCE_TAG="git-${DRONE_COMMIT_SHA:0:7}-${DRONE_BUILD_NUMBER}"
+        PROD_TAG=$(cat .image-tag)
+
+        MANIFEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$SOURCE_TAG" --query 'images[0].imageManifest' --output text)
+        if [ -z "$MANIFEST" ] || [ "$MANIFEST" = "None" ]; then
+          echo "❌ Image $NAME:$SOURCE_TAG not found in ECR"
+          exit 1
+        fi
+        if ! OUT=$(aws ecr put-image --repository-name "$NAME" --image-tag "$PROD_TAG" --image-manifest "$MANIFEST" 2>&1); then
+          case "$OUT" in
+            *AlreadyExistsException*) echo "⚠️  $NAME:$PROD_TAG already exists, checking its digest" ;;
+            *) echo "$OUT"; exit 1 ;;
+          esac
+        fi
+        # With immutable tags, an existing prod tag can point to an earlier build of this tree.
+        SOURCE_DIGEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$SOURCE_TAG" --query 'images[0].imageId.imageDigest' --output text)
+        PROD_DIGEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$PROD_TAG" --query 'images[0].imageId.imageDigest' --output text)
+        if [ "$PROD_DIGEST" != "$SOURCE_DIGEST" ]; then
+          echo "❌ $NAME:$PROD_TAG is $PROD_DIGEST, but the image deployed to staging is $SOURCE_DIGEST"
+          exit 1
+        fi
+        echo "✅ Retagged $NAME:$SOURCE_TAG as $PROD_TAG"
+
 ---
 kind: pipeline
 type: kubernetes
-name: prod
+name: production
+
+# One release at a time, so an older one cannot finish after a newer one.
+concurrency:
+  limit: 1
 
 trigger:
   branch:
     - main
+  event:
+    - push
 
 steps:
-  - name: publish-backend
-    image: plugins/kaniko-ecr
-    settings:
-      create_repository: true
-      registry: 795250896452.dkr.ecr.us-east-1.amazonaws.com
-      repo: industrysolutions/capitalmarkets-react-agent-stocks-bian
-      tags:
-        - git-${DRONE_COMMIT_SHA:0:7}
-        - latest
-      dockerfile: Dockerfile.backend
-      access_key:
+  # Edit prod.yaml in the build workspace only; it is never committed.
+  - name: set-prod-image
+    image: alpine/git:latest
+    commands:
+      - apk add --no-cache yq
+      - |
+        set -eu
+        TAG="prod-tree-$(git rev-parse 'HEAD^{tree}')"
+        echo "$TAG" > .image-tag
+        export TAG
+        yq -i '.image.tag = strenv(TAG)' environments/prod.yaml
+
+  # Stop before Helm if the image was never deployed to staging.
+  - name: verify-prod-image
+    image: amazon/aws-cli:latest
+    environment:
+      AWS_ACCESS_KEY_ID:
         from_secret: ecr_access_key
-      secret_key:
+      AWS_SECRET_ACCESS_KEY:
         from_secret: ecr_secret_key
-    when:
-      event:
-        - push
+      AWS_DEFAULT_REGION: us-east-1
+    commands:
+      - |
+        set -eu
+        TAG=$(cat .image-tag)
+        NAME="industrysolutions/capitalmarkets-react-agent-stocks"
+        DIGEST=$(aws ecr batch-get-image --repository-name "$NAME" --image-ids imageTag="$TAG" --query 'images[0].imageId.imageDigest' --output text)
+        if [ -z "$DIGEST" ] || [ "$DIGEST" = "None" ]; then
+          echo "❌ No staging-tested image $NAME:$TAG. Check the staging pipeline, then restart this build."
+          exit 1
+        fi
+        echo "✅ $NAME:$TAG $DIGEST"
 
   - name: deploy-backend-prod
     image: public.ecr.aws/kanopy/drone-helm:v3
@@ -88,8 +210,7 @@ steps:
       namespace: industrysolutions
       release: capitalmarkets-stocks-bian-prod
       values:
-        - "image.tag=git-${DRONE_COMMIT_SHA:0:7}"
-        - "image.repository=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/capitalmarkets-react-agent-stocks-bian"
+        - "image.repository=795250896452.dkr.ecr.us-east-1.amazonaws.com/industrysolutions/capitalmarkets-react-agent-stocks"
         - "ingress.enabled=true"
         - "ingress.hosts[0]=capitalmarkets-react-agent-stocks-bian.industrysolutions.prod.corp.mongodb.com"
         - "mesh.enabled=true"
@@ -100,7 +221,20 @@ steps:
       api_server: https://api.prod.corp.mongodb.com
       kubernetes_token:
         from_secret: prod_kubernetes_token
-      values_files: [ "environments/prod.yaml" ]
-    when:
-      event:
-        - push
+      values_files: ["environments/prod.yaml"]
+
+  - name: wait-for-prod-rollout
+    image: alpine/k8s:1.31.5
+    environment:
+      PROD_KUBE_TOKEN:
+        from_secret: prod_kubernetes_token
+    commands:
+      - |
+        K="kubectl --server=https://api.prod.corp.mongodb.com --token=$PROD_KUBE_TOKEN --namespace=industrysolutions"
+        if ! $K rollout status deployment/capitalmarkets-stocks-bian-prod-web-app --timeout=300s; then
+          echo "❌ Production rollout did not complete"
+          $K get pods -l app.kubernetes.io/instance=capitalmarkets-stocks-bian-prod -o wide || true
+          $K get events --sort-by=.lastTimestamp | tail -30 || true
+          exit 1
+        fi
+        echo "✅ Production rollout complete"
